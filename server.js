@@ -1,6 +1,8 @@
 // ANDYMINE – servidor dedicado (WebSocket)
 // Nadie hace de anfitrión: el servidor guarda los cambios del mundo y reenvía a los jugadores.
 // Cada jugador entra con su propio internet.
+// Los mobs, los ítems del suelo y las dimensiones los simula cada cliente (el servidor no genera terreno);
+// el servidor se encarga de bloques, posiciones, chat, skins, golpes y de dormir entre todos.
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -39,15 +41,29 @@ for (const sg of ['SIGINT', 'SIGTERM']) process.on(sg, () => { dirty = true; sav
 // ---- http (también sirve el juego si pones ANDYMINE-O.html junto al servidor) ----
 const server = http.createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200); return res.end('ok'); }
-  const f = path.join(__dirname, 'ANDYMINE-O.html');
-  if (fs.existsSync(f)) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return fs.createReadStream(f).pipe(res); }
+  const f = [process.env.GAME_FILE, 'ANDYMINE-SERV2.html', 'ANDYMINE-O.html', 'index.html']
+    .filter(Boolean).map(n => path.join(__dirname, n)).find(n => fs.existsSync(n));
+  if (f) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return fs.createReadStream(f).pipe(res); }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Servidor ANDYMINE activo. Jugadores: ' + players.size + '/' + MAXP);
 });
 const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
 
 // ---- jugadores ----
-const players = new Map();        // id -> { ws, name, seen }
+const players = new Map();        // id -> { ws, name, seen, sl, dim }
+const skins = new Map();          // id -> skin (data:image/png;base64,...)
+const okSkin = d => typeof d === 'string' && d.startsWith('data:image/png;base64,') && d.length < 30000;
+let lastSl = '';
+// dormir entre todos: cuando todos los jugadores (los que no están en otra dimensión) duermen, pasa la noche
+function checkSleep() {
+  const act = [...players.values()].filter(p => !p.dim);
+  if (!act.length) { lastSl = ''; return; }
+  const n = act.filter(p => p.sl).length, c = n + '/' + act.length;
+  if (n && n === act.length) {
+    tod0 = 0.02; t0 = Date.now(); dirty = true;
+    bc({ t: 'night' }); for (const p of players.values()) p.sl = false; lastSl = '';
+  } else if (c !== lastSl) { lastSl = c; if (n) bc({ t: 'slc', x: 'Durmiendo: ' + c }); }
+}
 let nextId = 1;
 const okName = n => /^[A-Za-z0-9_]{3,16}$/.test(n);
 const tx = (ws, m) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
@@ -57,9 +73,10 @@ const num = v => (typeof v === 'number' && isFinite(v)) ? v : 0;
 
 function drop(id) {
   const p = players.get(id); if (!p) return;
-  players.delete(id);
+  players.delete(id); skins.delete(id);
   try { p.ws.terminate(); } catch (_) {}
   bc({ t: 'bye', id });
+  checkSleep();
   say(p.name + ' salió');
   console.log('salió', p.name, '·', players.size, 'jugadores');
 }
@@ -85,6 +102,7 @@ wss.on('connection', ws => {
       players.set(id, { ws, name, seen: Date.now() });
       const e = []; for (const [i, v] of edits) e.push(i, v[0], v[1], v[2]);
       tx(ws, { t: 'init', n: NAME, seed: SEED, w: SIZE, v: 3, e, tod: (tod0 + (Date.now() - t0) / 1000 / 1200) % 1, g: MODE, sp: null, pp: lastPos[name] || null });
+      for (const [sid, d] of skins) tx(ws, { t: 'skin', id: sid, d });   // skins de los que ya estaban
       say(name + ' entró');
       console.log('entró', name, '·', players.size, 'jugadores');
       return;
@@ -94,6 +112,7 @@ wss.on('connection', ws => {
     switch (m.t) {
       case 'p': {                       // posición / pose
         lastPos[me.name] = [Math.round(num(m.x) * 100) / 100, Math.round(num(m.y) * 100) / 100, Math.round(num(m.z) * 100) / 100];
+        const sl = !!m.sl; if (sl !== !!me.sl) { me.sl = sl; checkSleep(); }
         bc({ ...m, t: 'p', id, n: me.name }, id); break;
       }
       case 'b': {                       // bloques cambiados
@@ -112,6 +131,13 @@ wss.on('connection', ws => {
         const x = String(m.x || '').slice(0, 120); if (!x) return;
         say(m.s ? '» ' + me.name + ' ' + x.slice(0, 60) : me.name + ': ' + x); break;
       }
+      case 'skin': {                    // skin del jugador (se reenvía con su id de servidor)
+        if (m.d !== null && !okSkin(m.d)) return;
+        if (m.d) skins.set(id, m.d); else skins.delete(id);
+        bc({ t: 'skin', id, d: m.d || null }, id); break;
+      }
+      case 'dim': me.dim = !!m.v; me.sl = false; checkSleep(); break;   // está en el Nether: no cuenta para dormir
+      case 'ka': break;                 // solo mantiene viva la conexión
       case 'leave': drop(id); break;
     }
   });
